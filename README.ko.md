@@ -45,6 +45,8 @@
 
 ### 설치
 
+Windows에서 소스로 `opencode.exe`를 빌드하고 내부망 모델 서버에 연결하려면 [PowerShell 설정 및 빌드 가이드](./script/windows/README.ko.md)를 참고하세요.
+
 ```bash
 # YOLO
 curl -fsSL https://opencode.ai/v2/install | bash
