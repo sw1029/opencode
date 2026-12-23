@@ -27,6 +27,7 @@ target
 .scripts
 .cache
 .direnv/
+.vs/
 
 # Local dev files
 opencode-dev
