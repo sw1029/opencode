@@ -42,6 +42,8 @@ import { QuestionTool } from "../tool/plugin/question.js"
 import { Tool } from "../tool.js"
 import { SessionAffinity } from "./affinity.js"
 import { SessionHookMessage } from "./hook-message.js"
+import { SessionLab } from "./lab.js"
+import { SessionLabPolicy } from "./lab-policy.js"
 import { MediaLimit } from "./media-limit.js"
 import { SessionModelTransport } from "./model-transport.js"
 import { SessionRunnerModel } from "./runner/model.js"
@@ -132,16 +134,17 @@ export const replay = (input: History) => {
   }
 }
 
-export const baseTranscript = (
-  input: History & {
-    readonly agent: Agent.Info
-    readonly tools: Tool.Snapshot
-    readonly initial: ReadonlyArray<Instructions.Rendered>
-  },
-) => {
-  return {
-    ...replay(input),
-    system: [
+export interface TranscriptInput extends History {
+  readonly agent: Agent.Info
+  readonly tools: Tool.Snapshot
+  readonly initial: ReadonlyArray<Instructions.Rendered>
+  readonly kind?: "primary" | "compaction" | "generate"
+}
+
+const originalPrompt: SessionLabPolicy.Prompt = {
+  combine: Instructions.combine,
+  compose: (input) =>
+    [
       SystemPart.make(
         input.agent.system
           ? input.agent.system
@@ -152,8 +155,12 @@ export const baseTranscript = (
         metadata: { experimental: { instructions: input.initial } },
       },
     ].filter((part) => part.text.length > 0),
-  }
 }
+
+export const baseTranscript = (input: TranscriptInput, prompt = originalPrompt) => ({
+  ...replay(input),
+  system: prompt.compose(input),
+})
 
 const mimeToModality = (mime: string) => {
   if (mime.startsWith("image/")) return "image"
@@ -447,6 +454,7 @@ type Definitions = PluginHooks.Domains["session"]["context"]["tools"]
 
 /** Builds the model request for each session flow. Each entry runs its own plugin hook. */
 export interface Interface {
+  readonly prompt: SessionLabPolicy.Prompt
   /** Apply provider routing and HTTP hooks to a prepared request without changing its prompt. */
   readonly provider: (
     scope: Omit<PluginHooks.Domains["session"]["model.request"], "baseURL" | "headers">,
@@ -476,6 +484,7 @@ export const layer = Layer.effect(
     const transport = yield* SessionModelTransport.Service
     const app = yield* App.Service
     const flags = Option.getOrUndefined(yield* Effect.serviceOption(Flag.Service))
+    const prompt = yield* SessionLabPolicy.prompt(flags?.current().lab_prompt, originalPrompt)
     const mediaLimits = Option.getOrUndefined(yield* Effect.serviceOption(MediaLimit.Service))
     const prepare = Effect.fn("SessionModelRequest.prepare")(function* <
       S extends SessionRequest & { tools?: Definitions },
@@ -525,6 +534,8 @@ export const layer = Layer.effect(
         }),
       )
       const fullCodeMode = flags !== undefined && (yield* flags.enabled("full_codemode"))
+      if (kind === "primary" && SessionLab.enabled())
+        SessionLab.policy(session.id, kind, { ...prompt.info, operation: "compose" })
       const system =
         fullCodeMode && Array.from(hooked.values()).some((t) => t.name === "execute")
           ? replaceCodeModeParallel(shaped.system)
@@ -567,6 +578,7 @@ export const layer = Layer.effect(
         ),
         tools: Array.from(hooked, ([name, t]) => ({ ...t, name })),
         ...generation,
+        ...SessionLabPolicy.sampling(),
         native: Object.keys(native).length === 0 ? undefined : native,
       })
 
@@ -695,6 +707,7 @@ export const layer = Layer.effect(
         hooks.trigger("session", name, { ...draft, agent, tools })
 
     return Service.of({
+      prompt: prompt.strategy,
       provider,
       primary: (input) => prepare("primary", input, agentHook("context", input.agent)),
       compaction: (input) => prepare("compaction", input, agentHook("compaction", input.agent)),

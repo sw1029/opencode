@@ -21,6 +21,7 @@ import { MessageDecodeError } from "@opencode/core/session/error"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionLabPolicy } from "@opencode/core/session/lab-policy"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Token } from "@opencode/core/util/token"
@@ -45,6 +46,8 @@ import { Shell } from "@opencode/schema/shell"
 import { DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream, Tracer } from "effect"
 import { TestClock } from "effect/testing"
 import { asc, eq, inArray, sql } from "drizzle-orm"
+import { withEnv } from "./fixture/env"
+import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { languageModel } from "../../ai/test/lib/model"
 
@@ -124,6 +127,90 @@ const layer = AppNodeBuilder.build(
 // Tests channels keep flags off; the subagent tests turn theirs on.
 const it = testEffect(layer)
 const flagged = testEffect(layer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, "compaction_jobs"))))
+
+it.effect("lab seed zero reaches primary and summary requests only when explicitly set", () =>
+  Effect.gen(function* () {
+    const fixture = yield* summaryFixture([textUser("Earlier question"), textUser("Continue")])
+    const builder = yield* SessionModelRequest.Service
+    const context = fixture.context
+    const build = () =>
+      builder.primary({
+        ...context,
+        ...SessionModelRequest.baseTranscript({ ...context, agent: context.agent.info }),
+        agent: context.agent.id,
+      })
+    yield* withEnv({ HARNESSLAB_SEED: undefined }, () =>
+      Effect.gen(function* () {
+        expect((yield* build()).request.seed).toBeUndefined()
+      }),
+    )
+    yield* withEnv({ HARNESSLAB_SEED: "0" }, () =>
+      Effect.gen(function* () {
+        expect((yield* build()).request.seed).toBe(0)
+        expect(yield* fixture.run()).toEqual({ status: "completed" })
+        expect(requests[0].seed).toBe(0)
+      }),
+    )
+  }),
+)
+
+// Test-only forwarding factories exercise both injection points without introducing a second algorithm.
+const di = testEffect(Layer.empty)
+for (const prompt of [false, true]) {
+  for (const compact of [false, true]) {
+    const keys = [prompt ? "lab_prompt" : "-lab_prompt", compact ? "lab_compaction" : "-lab_compaction"]
+    di.effect(`lab delegates to original independently (${keys})`, () => {
+      const calls: string[] = []
+      const makePrompt: SessionLabPolicy.PromptFactory = (original) => ({
+        ...original,
+        compose(input) {
+          calls.push(input.kind ?? "primary")
+          return original.compose(input)
+        },
+      })
+      const makeCompaction: SessionLabPolicy.CompactionFactory = (original, deps) => ({
+        ...original,
+        compact(trigger) {
+          calls.push(trigger.reason)
+          expect(deps.settings().auto).toBe(true)
+          return original.compact(trigger)
+        },
+        precompute(context, estimate) {
+          calls.push("precompute")
+          return original.precompute(context, estimate)
+        },
+      })
+      const load = async (url: URL) => {
+        if (url.pathname.endsWith("/lab/prompt/forward.ts")) return { default: makePrompt }
+        if (url.pathname.endsWith("/lab/compaction/forward.ts")) return { default: makeCompaction }
+        throw new Error("Unexpected injection path")
+      }
+      return withEnv({ HARNESSLAB_PROMPT: "forward", HARNESSLAB_COMPACTION: "forward" }, () =>
+        Effect.gen(function* () {
+          const fixture = yield* summaryFixture([textUser("Earlier question"), textUser("Continue")])
+          const builder = yield* SessionModelRequest.Service
+          const context = fixture.context
+          const input = { ...context, agent: context.agent.info, kind: "primary" as const }
+          const expected = SessionModelRequest.baseTranscript(input)
+          expect(SessionModelRequest.baseTranscript(input, builder.prompt)).toEqual(expected)
+          expect(fixture.compaction.estimatePrompt(context)).toEqual(SessionCompaction.estimatePrompt(context))
+          yield* fixture.compaction.precompute(Effect.succeed(context))
+          expect(yield* fixture.run()).toEqual({ status: "completed" })
+          expect(requests).toHaveLength(1)
+          expect(requests[0].system).toEqual(expected.system)
+          expect(calls.includes("primary")).toBe(prompt)
+          expect(calls.includes("compaction")).toBe(prompt)
+          expect(calls.includes("precompute")).toBe(compact)
+          expect(calls.includes("manual")).toBe(compact)
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(Flag.Overrides, keys.join(",")),
+          Effect.provideService(SessionLabPolicy.Load, load),
+        ),
+      )
+    })
+  }
+}
 
 it.effect("compaction describes tool media without embedding base64", () =>
   Effect.gen(function* () {
@@ -1437,6 +1524,68 @@ it.effect("automatic compaction swaps in the background summary without another 
     )
   }),
 )
+
+for (const adopt of [true, false]) {
+  it.effect(`lab accounts for each summary once when a precomputed result is ${adopt ? "adopted" : "discarded"}`, () =>
+    Effect.gen(function* () {
+      const trace = (yield* tmpdirScoped()).path + "/trace.jsonl"
+      const compaction = yield* SessionCompaction.Service
+      const bus = yield* Bus.Service
+      const session = yield* insertSession(Session.ID.create())
+      const history = precomputeHistory()
+      const near = loaded(session, history.near)
+      // A different history invalidates a paid-for summary, so a separate foreground call is needed.
+      const due = loaded(session, adopt ? history.due : precomputeHistory().due)
+      yield* withEnv({ HARNESSLAB_TRACE: trace }, () =>
+        Effect.gen(function* () {
+          expect(yield* compaction.compact({ reason: "auto", context: near })).toEqual({ status: "skipped" })
+          const paid = yield* bus
+            .subscribe(SessionEvent.UsageRecorded)
+            .pipe(Stream.take(1), Stream.runDrain, Effect.forkChild({ startImmediately: true }))
+          yield* compaction.precompute(Effect.succeed(near))
+          yield* Fiber.join(paid)
+          expect(yield* compaction.compact({ reason: "auto", context: due })).toEqual({ status: "completed" })
+        }),
+      )
+      const data = yield* Effect.promise(() => Bun.file(trace).text())
+      expect(data).not.toContain("First question")
+      expect(data).not.toContain("manual summary")
+      const rows = data
+        .trim()
+        .split("\n")
+        .map((line): Record<string, unknown> => JSON.parse(line))
+      const calls = rows.filter((row) => row.type === "request")
+      const started = rows.filter((row) => row.event === "started")
+      expect(started).toHaveLength(2)
+      const background = started[0].compactionID
+      const foreground = started[1].compactionID
+      expect(background).not.toBe(foreground)
+      expect(calls).toHaveLength(adopt ? 1 : 2)
+      expect(calls[0]).toMatchObject({
+        kind: "compaction",
+        compactionID: background,
+        background: true,
+        usage: { input: 15, output: 6, reasoning: 2 },
+        normalized: { input: 10, output: 4, cache: { read: 3, write: 2 } },
+      })
+      expect(rows.find((row) => row.event === "skipped")).toMatchObject({ settings: { background: true } })
+      expect(rows.find((row) => row.event === (adopt ? "adopted" : "discarded"))).toMatchObject({
+        compactionID: background,
+        foregroundID: foreground,
+      })
+      expect(rows.find((row) => row.event === "completed")).toMatchObject({
+        compactionID: foreground,
+        adoptedID: adopt ? background : null,
+      })
+      if (adopt) {
+        expect(rows.find((row) => row.event === "ready")?.compactionID).toBe(background)
+        expect(rows.find((row) => row.event === "waited")?.waitMs).toBeNumber()
+        expect(calls[0].status).toBe("completed")
+      }
+      if (!adopt) expect(calls[1]).toMatchObject({ compactionID: foreground, background: false })
+    }),
+  )
+}
 
 it.effect("automatic compaction waits for a background summary still being written", () =>
   Effect.gen(function* () {

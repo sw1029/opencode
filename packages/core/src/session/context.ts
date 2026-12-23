@@ -266,7 +266,7 @@ const layer = Layer.effect(
         // Ordered from most to least shared across sessions so the baseline stays a reusable
         // prompt-cache prefix: user-level catalog and guidance, then project instructions, then
         // the date and environment, which vary by day and directory.
-        instructions: Instructions.combine([
+        instructions: request.prompt.combine([
           CodeModeInstructions.make(tools.codeModeCatalog),
           CodeModeAgents.instructions(codeModeAgents && tools.codeModeCatalog !== undefined, delegate),
           loaded.mcp,

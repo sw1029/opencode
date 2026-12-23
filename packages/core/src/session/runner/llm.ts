@@ -327,7 +327,7 @@ const layer = Layer.effect(
             Effect.flatMap(retryAttempt === undefined ? loadContext : context.load),
           ))
         initial = undefined
-        const checkedEstimate = SessionCompaction.estimatePrompt(checked)
+        const checkedEstimate = compaction.estimatePrompt(checked)
         const compacted = yield* compaction.compact({ reason: "auto", context: checked, estimate: checkedEstimate })
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
@@ -342,7 +342,7 @@ const layer = Layer.effect(
             ? yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load))
             : checked
         compactedSinceStep = false
-        const estimate = loaded === checked ? checkedEstimate : SessionCompaction.estimatePrompt(loaded)
+        const estimate = loaded === checked ? checkedEstimate : compaction.estimatePrompt(loaded)
         yield* compaction.precompute(Effect.succeed(loaded), estimate)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
         const endsTurnTool =
@@ -350,14 +350,18 @@ const layer = Layer.effect(
           CodeModeAgents.sessionMarker(loaded.session.id, loaded.session.metadata)?.structured === true
             ? CodeModeAgents.OUTPUT_TOOL
             : undefined
-        const transcript = SessionModelRequest.baseTranscript({
-          agent: loaded.agent.info,
-          model: loaded.model,
-          tools: loaded.tools,
-          initial: loaded.initial,
-          messages: loaded.messages,
-          attachmentPaths: loaded.attachmentPaths,
-        })
+        const transcript = SessionModelRequest.baseTranscript(
+          {
+            kind: "primary",
+            agent: loaded.agent.info,
+            model: loaded.model,
+            tools: loaded.tools,
+            initial: loaded.initial,
+            messages: loaded.messages,
+            attachmentPaths: loaded.attachmentPaths,
+          },
+          context.request.prompt,
+        )
         const prepared = yield* context.request
           .primary({
             session: loaded.session,

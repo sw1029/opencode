@@ -10,6 +10,7 @@ import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
 import { StepFailedError } from "../error.js"
 import { SessionEvent } from "../event.js"
+import { SessionLab } from "../lab.js"
 import { SessionMessage } from "../message.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionSchema } from "../schema.js"
@@ -144,6 +145,10 @@ export const make = Effect.gen(function* () {
     // Read to the end, not just the finish event, so the next request can reuse this response.
     // The span covers only the provider stream, so model time separates from tools, which run in this consumer.
     const providerStream = llm.stream(input.prepared.request, input.prepared.options).pipe(
+      SessionLab.stream(input.sessionID, "primary", input.prepared.request, input.model.cost, {
+        messageID: input.assistantMessageID,
+        retry: input.retryAttempt ?? 0,
+      }),
       Stream.provideContext(input.prepared.context ?? Context.empty()),
       Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
       Stream.runForEach((event) =>

@@ -16,6 +16,7 @@ import { SessionPrompt } from "./prompt.js"
 import { canInline, userContent } from "./runner/to-llm-message.js"
 import { type AgentNotFoundError, AttachmentError, type SkillNotFoundError } from "./error.js"
 import { SessionHistory } from "./history.js"
+import { SessionLab } from "./lab.js"
 import { SessionModelRequest } from "./model-request.js"
 import { ModelRetry } from "../model-retry.js"
 import type { SessionRunnerModel } from "./runner/model.js"
@@ -76,14 +77,18 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
     const session = selection.session
     const model = yield* context.resolveModel(session, { kind: "generate", agent: selection.agent.id })
     const history = yield* SessionHistory.preview(database.db, session.id, selection.instructions, model)
-    const transcript = SessionModelRequest.baseTranscript({
-      agent: selection.agent.info,
-      model,
-      tools: selection.tools,
-      initial: history.initial,
-      messages: history.messages,
-      attachmentPaths: yield* context.attachmentPaths(history.messages),
-    })
+    const transcript = SessionModelRequest.baseTranscript(
+      {
+        kind: "generate",
+        agent: selection.agent.info,
+        model,
+        tools: selection.tools,
+        initial: history.initial,
+        messages: history.messages,
+        attachmentPaths: yield* context.attachmentPaths(history.messages),
+      },
+      context.request.prompt,
+    )
     const prepared = yield* context.request.generate({
       session,
       agent: selection.agent.id,
@@ -101,7 +106,9 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       providerID: model.ref.providerID,
       modelID: model.ref.id,
     })
-    const response = yield* llm.generate(prepared.request, prepared.options).pipe(ModelRetry.retry)
+    const response = yield* llm
+      .generate(prepared.request, prepared.options)
+      .pipe(SessionLab.response(session.id, "generate", prepared.request, model.cost), ModelRetry.retry)
     const usage = SessionUsage.record(response.usage, model.cost)
     yield* bus.publish(SessionEvent.UsageRecorded, { sessionID: session.id, source: "generate", ...usage })
     return { text: Message.text(response.message), ...usage }
