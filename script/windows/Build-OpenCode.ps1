@@ -33,11 +33,19 @@ function Get-ProjectBun {
     $globalBun = Get-Command bun.exe -CommandType Application -ErrorAction SilentlyContinue
     if ($globalBun -and (& $globalBun.Source --version) -eq $version) { return $globalBun.Source }
 
-    $cpu = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
-        'X64' { 'x64' }
-        'Arm64' { 'aarch64' }
-        default { throw 'Windows x64 or ARM64 is required.' }
+    # Modified: Windows PowerShell 5.1-compatible architecture detection.
+    $architecture = $env:PROCESSOR_ARCHITEW6432
+    if (-not $architecture) {
+        $architecture = $env:PROCESSOR_ARCHITECTURE
     }
+
+    $cpu = switch ([string]$architecture) {
+        'AMD64' { 'x64' }
+        'X64'   { 'x64' }
+        'ARM64' { 'aarch64' }
+        default { throw "Unsupported Windows architecture: $architecture" }
+    }
+
     $package = "@oven/bun-windows-$cpu"
     $prefix = "$root\.cache\bun-$version-$cpu"
     $localBun = "$prefix\node_modules\$package\bin\bun.exe"
