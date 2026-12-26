@@ -165,6 +165,7 @@ export const make = Effect.gen(function* () {
             cancel,
             fiber: yield* Effect.uninterruptibleMask((restore) =>
               restore(executeTool(event, cancel)).pipe(
+                SessionLab.tool(input.sessionID, input.assistantMessageID, event),
                 Effect.flatMap(toolOutput.truncate),
                 Effect.flatMap((outcome) => {
                   if (input.endsTurnTool !== undefined && event.name === input.endsTurnTool) endsTurn = true

@@ -537,7 +537,9 @@ export const layer = Layer.effect(
       // An encrypted native window estimates as nothing, so wait for a response to measure it.
       const measured = messages.findLastIndex((message) => hasMeasuredPrompt(message, context.model.ref))
       if (measured < messages.findLastIndex(SessionHistory.isNativeCompaction)) return false
-      return total(estimate ?? estimateInput(context)) >= ceiling
+      if (total(estimate ?? estimateInput(context)) < ceiling) return false
+      // A pending first request has no earlier history to summarize. Overflow recovery is handled separately.
+      return context.model.compaction?.type === "native" || SessionRecentText.pendingStart(messages) > 0
     }
 
     /**
@@ -568,7 +570,7 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       const messages = background?.messages ?? context.messages
-      const split = splitConversation(messages, keep)
+      const split = splitConversation(messages, keep, trigger.reason !== "manual" && !background)
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
@@ -1194,17 +1196,17 @@ const transcript = (
  * The newest messages within `keep` tokens, from `keepID` on, are kept verbatim beside the summary.
  * Undefined when there is nothing to compact.
  */
-const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: number) => {
-  const entries = messages.flatMap((message) => {
+const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: number, auto: boolean) => {
+  const entries = messages.flatMap((message, index) => {
     const text = SessionRecentText.messageToText(message)
-    return text ? [{ message, text }] : []
+    return text ? [{ message, text, index }] : []
   })
   if (entries.length === 0) return undefined
 
   const first = entries[recentStart(entries, keep, previousCompaction(messages))]
-  return {
-    keepID: first?.message.id,
-  }
+  // The historical tail budget must not drop a new user prompt that has yet to reach the model.
+  const pending = auto ? SessionRecentText.pendingStart(messages) : messages.length
+  return { keepID: messages[Math.min(first?.index ?? messages.length, pending)]?.id }
 }
 
 /** The request without the retained tail, which starts at the message with ID `from`. */

@@ -1,7 +1,7 @@
 export * as SessionLabPolicy from "./lab-policy.js"
 
 import type { AI, SystemPart } from "@opencode/ai/effect"
-import { Context, Effect, type Scope } from "effect"
+import { Cause, Context, Effect, type Scope } from "effect"
 import type { Bus } from "../bus.js"
 import type { Flag } from "../flag.js"
 import type { Instructions } from "../instructions/index.js"
@@ -31,9 +31,16 @@ export interface Dependencies {
 export type PromptFactory = (original: Prompt) => Prompt
 export type CompactionFactory = (original: Compaction, dependencies: Dependencies) => Compaction
 
-// Resolve beside the harness, never in the target project's working directory.
+// Bun can only include the built-in policies in a standalone binary if their import paths
+// are known at build time. Source worktrees may also supply their own modules beside this file.
 export const Load = Context.Reference<(url: URL) => Promise<unknown>>("@opencode/SessionLab/Load", {
-  defaultValue: () => (url) => import(url.href),
+  defaultValue: () => (url) => {
+    if (url.pathname.endsWith("/lab/prompt/hermes.ts")) return import("./lab/prompt/hermes.js")
+    if (url.pathname.endsWith("/lab/prompt/pi.ts")) return import("./lab/prompt/pi.js")
+    if (url.pathname.endsWith("/lab/compaction/hermes.ts")) return import("./lab/compaction/hermes.js")
+    if (url.pathname.endsWith("/lab/compaction/pi.ts")) return import("./lab/compaction/pi.js")
+    return import(url.href)
+  },
 })
 
 function select<T extends object, D>(
@@ -42,24 +49,40 @@ function select<T extends object, D>(
   original: T,
   dependencies: D,
 ) {
+  const variable = slot === "prompt" ? "HARNESSLAB_PROMPT" : "HARNESSLAB_COMPACTION"
   return Effect.gen(function* () {
-    const name = process.env[slot === "prompt" ? "HARNESSLAB_PROMPT" : "HARNESSLAB_COMPACTION"] ?? "original"
+    const name = process.env[variable] ?? "original"
     const implementation = flag?.enabled ? name : "original"
     const info = { implementation, enabled: flag?.enabled ?? false, source: flag?.source ?? "default" }
     if (implementation === "original") return { strategy: original, info }
-    if (!/^[a-z][a-z0-9_-]*$/.test(implementation)) throw new Error(`Invalid ${slot} implementation ID`)
+    if (!/^[a-z][a-z0-9_-]*$/.test(implementation))
+      throw new Error(`Invalid ${slot} implementation ID: ${implementation}`)
     const load = yield* Load
-    const url = new URL(`./lab/${slot}/${implementation}.ts`, import.meta.url)
-    const module = yield* Effect.promise(() => load(url))
+    const key = `${slot}/${implementation}`
+    const url = new URL(`./lab/${key}.ts`, import.meta.url)
+    const module = yield* Effect.promise(() =>
+      load(url).catch((cause) => {
+        throw new Error(
+          `Cannot load lab policy ${key}. Built-in IDs: original, hermes, pi. Custom modules require a source worktree. ${cause}`,
+          { cause },
+        )
+      }),
+    )
     if (!module || typeof module !== "object" || !("default" in module) || typeof module.default !== "function")
-      throw new Error(`Expected a default factory in ${url.href}`)
+      throw new Error(`Expected a default factory for lab policy ${key} in ${url.href}`)
     const strategy: T = module.default(original, dependencies)
-    for (const key in original) {
-      if (!strategy || typeof strategy[key] !== "function")
-        throw new Error(`Missing ${slot} method ${key} in ${url.href}`)
+    for (const method in original) {
+      if (!strategy || typeof strategy[method] !== "function")
+        throw new Error(`Missing method ${method} for lab policy ${key} in ${url.href}`)
     }
     return { strategy, info }
-  })
+  }).pipe(
+    Effect.tapCause((cause) =>
+      Effect.sync(() => {
+        console.error(`HarnessLab ${slot}/${process.env[variable]}: ${Cause.squash(cause)}`)
+      }),
+    ),
+  )
 }
 
 export function prompt(flag: Flag.State | undefined, original: Prompt) {

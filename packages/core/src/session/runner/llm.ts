@@ -328,13 +328,16 @@ const layer = Layer.effect(
           ))
         initial = undefined
         const checkedEstimate = compaction.estimatePrompt(checked)
-        const compacted = yield* compaction.compact({ reason: "auto", context: checked, estimate: checkedEstimate })
-        if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
-        if (compacted.status === "completed") {
-          mediaLimits.clearSession(sessionID)
-          assistantMessageID = SessionMessage.ID.create()
-          compactedSinceStep = true
-          continue
+        // A checkpoint can still be followed by unprocessed user input. Try that request before compacting again.
+        if (!compactedSinceStep) {
+          const compacted = yield* compaction.compact({ reason: "auto", context: checked, estimate: checkedEstimate })
+          if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
+          if (compacted.status === "completed") {
+            mediaLimits.clearSession(sessionID)
+            assistantMessageID = SessionMessage.ID.create()
+            compactedSinceStep = true
+            continue
+          }
         }
         // Only once the check has passed, so what the hook records can't start another compaction.
         const loaded =

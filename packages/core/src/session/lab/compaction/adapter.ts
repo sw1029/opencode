@@ -49,6 +49,16 @@ export interface Policy {
   plan: (input: Input) => Plan | undefined
 }
 
+// Both policies expand stored messages into multiple rows. Never cut in the middle
+// of newly delivered prompts that still need their first reply.
+export function retainedStart(input: Input, start: number, find: (id: SessionMessage.ID) => number) {
+  if (input.reason === "manual") return start
+  const pending = input.messages[SessionRecentText.pendingStart(input.messages)]
+  if (!pending) return start
+  const index = find(pending.id)
+  return index < 0 ? start : Math.min(index, start)
+}
+
 type ResultWindow = ReturnType<Plan["finish"]>
 type Run = {
   id: string
@@ -96,24 +106,30 @@ function shrinks(input: Input, plan: Pick<Plan, "keepID">, result: ResultWindow)
   const { context, messages } = input
   const cut = plan.keepID ? messages.findIndex((m) => m.id === plan.keepID) : messages.length
   if (cut < 0 || !result.text.trim()) return false
-  const recent = messages.slice(cut).map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
+  const kept = messages.slice(cut)
+  const pending = input.reason === "manual" ? kept.length : SessionRecentText.pendingStart(kept)
+  const recent = SessionRecentText.render(kept, pending)
   const checkpoint: SessionMessage.CompactionCompleted = {
     id: messages[0].id,
     time: { created: messages[0].time.created },
     type: "compaction",
     status: "completed",
-    reason: "auto",
+    reason: input.reason === "manual" ? "manual" : "auto",
     summary: result.text,
     metadata: { ...result.metadata, recent },
   }
-  const before = toLLMMessages(
-    context.messages,
-    context.model.ref,
-    context.model.model.api.metadataKey,
-    context.attachmentPaths,
-    context.model.credentialID,
-  )
-  return estimateMessages(toLLMMessages([checkpoint], context.model.ref)) < estimateMessages(before)
+  const estimate = (items: readonly SessionMessage.Info[]) =>
+    estimateMessages(
+      toLLMMessages(
+        items,
+        context.model.ref,
+        context.model.model.api.metadataKey,
+        context.attachmentPaths,
+        context.model.credentialID,
+      ),
+    )
+  const active = kept.slice(pending).filter((m) => m.type === "user")
+  return estimate([checkpoint, ...active]) < estimate(context.messages)
 }
 
 export function adapter(policy: Policy): SessionLabPolicy.CompactionFactory {
@@ -131,9 +147,10 @@ export function adapter(policy: Policy): SessionLabPolicy.CompactionFactory {
       const previous = first?.type === "compaction" && first.status === "completed" ? first : undefined
       const keepID = previous?.metadata?.keepID
       const rows: SessionMessage.Info[] = []
-      // The projector only materializes "recent" as text. Read original rows, newest first,
-      // back to keepID. This also works after a fork where keepID has been remapped.
+      // Restore original rows behind the textual history. Pending users already
+      // replayed alongside the checkpoint must not be counted a second time.
       if (previous && Schema.is(SessionMessage.ID)(keepID)) {
+        const current = new Set(context.messages.map((message) => message.id))
         let cursor = previous.id
         while (true) {
           const page = yield* store
@@ -145,12 +162,10 @@ export function adapter(policy: Policy): SessionLabPolicy.CompactionFactory {
             })
             .pipe(Effect.mapError(toSessionError))
           const index = page.findIndex((m) => m.id === keepID)
-          if (index >= 0) {
-            rows.push(...page.slice(0, index + 1))
-            break
-          }
+          const batch = index >= 0 ? page.slice(0, index + 1) : page
+          rows.push(...batch.filter((message) => !current.has(message.id)))
+          if (index >= 0) break
           if (page.length < 64) return yield* Effect.fail(failure("The retained checkpoint boundary is missing"))
-          rows.push(...page)
           cursor = page[page.length - 1].id
         }
         rows.reverse()
@@ -343,17 +358,17 @@ export function adapter(policy: Policy): SessionLabPolicy.CompactionFactory {
       const estimate = (reason !== "manual" && trigger.estimate) || original.estimatePrompt(context)
       const pressure = policy.pressure(context, estimate, requests.prompt)
       const run: Run = { id: SessionLab.id(), background: false }
-      const skip = () => {
-        SessionLab.compaction(sessionID, run.id, "skipped", { reason, ...pressure })
+      const skip = (skipReason: string) => {
+        SessionLab.compaction(sessionID, run.id, "skipped", { reason, skipReason, ...pressure })
         return { status: "skipped" as const }
       }
       const last = context.messages.at(-1)
       if (reason !== "manual" && !settings.auto) {
         if (held) yield* discard(sessionID, held, "disabled")
-        return skip()
+        return skip("disabled")
       }
-      if (reason === "auto" && (!pressure.due || (last?.type === "compaction" && last.status === "completed")))
-        return skip()
+      if (reason === "auto" && !pressure.due) return skip("not-due")
+      if (reason === "auto" && last?.type === "compaction" && last.status === "completed") return skip("checkpoint")
 
       const loaded = yield* Effect.result(read(context, reason, pressure))
       const input = Result.isSuccess(loaded) ? loaded.success : undefined
@@ -361,7 +376,7 @@ export function adapter(policy: Policy): SessionLabPolicy.CompactionFactory {
         held && input && reason !== "overflow" && settings.background && prefix(input, held.keepID) === held.prefix
       if (held && !match) yield* discard(sessionID, held, "stale or forced")
       const plan = input && !match ? policy.plan(input) : undefined
-      if (input && !plan && !match && reason === "auto") return skip()
+      if (input && !plan && !match && reason === "auto") return skip("no-cut")
       const why = reason === "manual" ? "manual" : "auto"
       const failed = (error: SessionError.Error) =>
         Effect.gen(function* () {
@@ -405,7 +420,7 @@ export function adapter(policy: Policy): SessionLabPolicy.CompactionFactory {
               SessionLab.compaction(sessionID, held.run.id, "discarded", { reason: "failed or no progress" })
             }
 
-            const fresh = plan ?? policy.plan(current)
+            const fresh = match ? policy.plan(current) : plan
             if (!fresh)
               return yield* Effect.fail<SessionError.Error>({
                 type: "compaction.unavailable",

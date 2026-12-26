@@ -17,6 +17,10 @@ const startupDirectory = process.cwd()
 function command(password: string, options: Options) {
   const [executable, ...args] = options.command ?? [...selfCommand(), "serve"]
   if (!executable) throw new Error("Failed to resolve standalone server command")
+  // Alternate policy modules can fail during Location initialization, before a session can report the error.
+  const lab = [process.env.HARNESSLAB_PROMPT, process.env.HARNESSLAB_COMPACTION].some(
+    (id) => id !== undefined && id !== "original",
+  )
   return ChildProcess.make(executable, [...args, "--stdio", "--port", "0"], {
     cwd: startupDirectory,
     // Explicit entry wins over anything inherited, so a user-exported
@@ -26,7 +30,7 @@ function command(password: string, options: Options) {
     // The server treats EOF on this pipe as the end of its ownership lease.
     // The OS closes it even when the TUI is killed before Effect finalizers run.
     stdin: "pipe",
-    stderr: process.env.OPENCODE_PRINT_LOGS === "1" ? "inherit" : "ignore",
+    stderr: process.env.OPENCODE_PRINT_LOGS === "1" || lab ? "inherit" : "ignore",
     killSignal: "SIGTERM",
     forceKillAfter: "3 seconds",
   })

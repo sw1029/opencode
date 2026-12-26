@@ -2,7 +2,8 @@ import { Message, ToolCallPart } from "@opencode/ai/effect"
 import { Option, Schema } from "effect"
 import type { SessionMessage } from "../../message.js"
 import { SessionRecentText } from "../../recent-text.js"
-import { adapter, type Input, type Policy } from "./adapter.js"
+import { type AttachmentPaths, userContent } from "../../runner/to-llm-message.js"
+import { adapter, type Input, type Policy, retainedStart } from "./adapter.js"
 
 // NousResearch/hermes-agent 82c2ae7, built-in text compressor, lean defaults.
 // The caller retains OpenCode's output sizing, event ledger and checkpoint projection.
@@ -36,7 +37,7 @@ export const hermes: Policy = {
         ? prompt +
           usage.output +
           usage.reasoning +
-          rows(context.messages.slice(index)).reduce(
+          rows(context.messages.slice(index), context.attachmentPaths).reduce(
             (total, row) => total + (row.id === anchor.id && !row.result ? 0 : price(row)),
             0,
           )
@@ -64,23 +65,26 @@ interface Row {
 
 // OpenCode stores tool results inside the calling assistant. Expand them for the
 // budget walk and summary, retaining the source ID for a legal checkpoint cut.
-function rows(messages: readonly SessionMessage.Info[]) {
+function rows(messages: readonly SessionMessage.Info[], paths?: AttachmentPaths) {
   return messages.flatMap((message): Row[] => {
     const id = message.id
     if (message.type === "user") {
-      const files = message.files?.map((file) => `[Attachment: ${file.name ?? file.mime}]`) ?? []
-      return [{ id, role: "user", body: [message.text, ...files].join("\n"), media: !!files.length }]
+      const body = userContent(message, paths)
+        .map((part) => (part.type === "text" ? part.text : `[Attachment: ${part.filename ?? part.media.mediaType}]`))
+        .join("\n")
+      return [{ id, role: "user", body, media: !!message.files?.length }]
     }
     if (message.type !== "assistant") {
       const body = SessionRecentText.messageToText(message)
       return body ? [{ id, role: "assistant", body: `[Internal context] ${body}` }] : []
     }
-    const body = message.content
+    const content = SessionRecentText.replayableContent(message)
+    const body = content
       .filter((p) => p.type === "text")
       .map((p) => p.text)
       .join("\n")
       .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "")
-    const calls = message.content.filter(
+    const calls = content.filter(
       (p): p is SessionMessage.AssistantTool =>
         p.type === "tool" && (p.state.status === "completed" || p.state.status === "error"),
     )
@@ -332,7 +336,7 @@ function quotes(middle: Row[]) {
 }
 
 function plan(input: Input) {
-  const list = rows(input.messages)
+  const list = rows(input.messages, input.context.attachmentPaths)
   const head = input.context.session.parentID ? 1 : input.previous ? 0 : 3
   if (list.length <= head + 4) return
   let start = head
@@ -346,7 +350,8 @@ function plan(input: Input) {
   const lean = Math.max(Math.min(10_000, share), input.pressure.threshold > 2_000 ? Math.min(term, share) : term)
   const budget = Math.max(1, Math.min(lean, Math.floor(window * 0.2)))
   const ceiling = Math.max(budget, Math.min(Math.floor(window * 0.2), Math.floor(budget * 1.5)))
-  const { end, restate } = cut(list, start, budget, ceiling)
+  const boundary = cut(list, start, budget, ceiling)
+  const end = retainedStart(input, boundary.end, (id) => list.findIndex((row) => row.id === id))
   if (end <= start) return
   const middle = list.slice(start, end)
   const cap = Math.min(160_000, Math.max(2_000, window * 2))
@@ -385,7 +390,7 @@ function plan(input: Input) {
         redact(summary),
         anchors(redact(middle.map((r) => r.body).join("\n"))),
         quotes(middle),
-        restate && "## Active request\n" + redact(restate),
+        boundary.restate && "## Active request\n" + redact(boundary.restate),
       ]
         .filter(Boolean)
         .join("\n\n"),

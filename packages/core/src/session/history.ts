@@ -327,10 +327,18 @@ const withRecentText = Effect.fnUntraced(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  // The recent text names attachments by mime and name only, so their bytes are never read.
   const kept = yield* Effect.forEach(yield* withParts(db, rows), decodeStoredRow, { concurrency: 1 })
-  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
-  return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
+  // A synthetic reminder or an empty retry can follow the checkpoint before the first reply.
+  const rest = entries.slice(1)
+  const answered = rest.some(({ message }) => message.type === "user" || SessionRecentText.endsPending(message))
+  const pending = compaction.reason === "auto" && !answered ? SessionRecentText.pendingStart(kept) : kept.length
+  const recent = SessionRecentText.render(kept, pending)
+  const checkpoint = { ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }
+  if (pending === kept.length) return [checkpoint, ...rest]
+  // Historical attachments are named by mime and name. Only active prompts need their bytes.
+  const active = rows.slice(pending).filter((row) => row.type === "user")
+  const prompts = yield* decodeMessageRows(db, active)
+  return [checkpoint, ...prompts.map((message, i) => ({ seq: active[i].seq, message })), ...rest]
 })
 
 export const load = Effect.fn("SessionHistory.load")(function* (

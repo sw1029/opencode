@@ -9,7 +9,8 @@ package install, build or model call. Use a fresh name for each new set of workt
 Use -ConfigFile for shared OpenCode settings. -PromptMode and -CompactionMode each
 select original or a module ID under packages/core/src/session/lab/<kind>/<id>.ts.
 -Timing sync or background overrides compaction.background independently.
-Use -Measure to direct local session traces to a fresh events.jsonl.
+Use -Measure to direct local session traces and command diagnostics to fresh
+events.jsonl and stderr.log files. The single-model guide uses PowerShell 7.4+.
 .EXAMPLE
 .\Invoke-OpenCodeLab.ps1 -Name trial -PromptPatch .\prompt.patch -WhatIf
 .EXAMPLE
@@ -151,7 +152,10 @@ if ($Timing -in 'sync', 'background') {
 }
 if ($Measure) {
     $environment.HARNESSLAB_TRACE = "$run\events.jsonl"
-    if (Test-Path -LiteralPath $environment.HARNESSLAB_TRACE) { throw 'Trace already exists. Choose a new -RunId.' }
+    $stderr = "$run\stderr.log"
+    if ((Test-Path -LiteralPath $environment.HARNESSLAB_TRACE) -or (Test-Path -LiteralPath $stderr)) {
+        throw "Trace or stderr already exists for RunId $RunId. Choose a new -RunId."
+    }
 }
 foreach ($dir in 'home', 'config\opencode', 'data', 'state', 'cache', 'tmp') {
     [IO.Directory]::CreateDirectory((Join-Path $run $dir)) | Out-Null
@@ -163,7 +167,18 @@ try {
         $previous[$key] = [Environment]::GetEnvironmentVariable($key)
         Set-Item -LiteralPath "Env:$key" -Value $environment[$key]
     }
-    & $Action
+    if (!$Measure) {
+        & $Action
+        return
+    }
+    try {
+        & $Action 2> $stderr
+        if ($LASTEXITCODE -ne 0) { throw "Native command failed (exit $LASTEXITCODE)." }
+    }
+    catch {
+        Write-Warning "OpenCode Lab failed for RunId $RunId. See $stderr"
+        throw
+    }
 }
 finally {
     Pop-Location

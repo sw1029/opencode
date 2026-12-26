@@ -97,15 +97,45 @@ try {
     & $exe --version
     if ($LASTEXITCODE -ne 0) { throw "opencode.exe --version failed (exit $LASTEXITCODE)." }
     Copy-Item -LiteralPath "$PSScriptRoot\Start-OpenCodeLan.ps1" -Destination $bin
-    Write-Host "Ready: $exe"
-    Write-Host "LAN launcher: $bin\Start-OpenCodeLan.ps1"
+    $binaryHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256 -ErrorAction Stop).Hash
     if ($Zip) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = "$root\dist\windows-cli\opencode-$env:OPENCODE_TARGET.zip"
+        $pending = "$archive.partial.zip"
         $files = @($exe, "$bin\Start-OpenCodeLan.ps1", "$PSScriptRoot\README.ko.md", "$root\LICENSE")
-        Compress-Archive -LiteralPath $files -DestinationPath $archive -CompressionLevel Fastest
+        # build.ts clears this output directory. Never reuse a previous attempt's ZIP.
+        if ((Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath $pending)) {
+            throw "Unexpected existing archive or partial ZIP: $archive"
+        }
+        try {
+            # Windows PowerShell can emit a non-terminating error and leave a ZIP without the executable.
+            Compress-Archive -LiteralPath $files -DestinationPath $pending -CompressionLevel Fastest -ErrorAction Stop
+            $zipFile = [IO.Compression.ZipFile]::OpenRead($pending)
+            try {
+                foreach ($file in $files) {
+                    $entry = $zipFile.GetEntry([IO.Path]::GetFileName($file))
+                    if (!$entry -or $entry.Length -ne (Get-Item -LiteralPath $file).Length) {
+                        throw "Missing or incomplete ZIP entry: $file"
+                    }
+                }
+                $stream = $zipFile.GetEntry('opencode.exe').Open()
+                try {
+                    if ((Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop).Hash -ne $binaryHash) {
+                        throw 'Archived opencode.exe differs from the build.'
+                    }
+                } finally { $stream.Dispose() }
+            } finally { $zipFile.Dispose() }
+            $archiveHash = (Get-FileHash -LiteralPath $pending -Algorithm SHA256 -ErrorAction Stop).Hash
+            [IO.File]::Move($pending, $archive)
+        } finally {
+            if (Test-Path -LiteralPath $pending -PathType Leaf) { Remove-Item -LiteralPath $pending }
+        }
         Write-Host "Archive: $archive"
-        Write-Host "SHA256: $((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash)"
+        Write-Host "SHA256: $archiveHash"
     }
+    Write-Host "Ready: $exe"
+    Write-Host "EXE SHA256: $binaryHash"
+    Write-Host "LAN launcher: $bin\Start-OpenCodeLan.ps1"
 }
 finally {
     Pop-Location

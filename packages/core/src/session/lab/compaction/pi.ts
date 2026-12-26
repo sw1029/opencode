@@ -32,7 +32,8 @@ import { TextBoundary } from "@opencode/util/text-boundary"
 import type { SessionContext } from "../../context.js"
 import type { SessionMessage } from "../../message.js"
 import { SessionModelRequest } from "../../model-request.js"
-import { adapter, type Policy } from "./adapter.js"
+import { SessionRecentText } from "../../recent-text.js"
+import { adapter, type Policy, retainedStart } from "./adapter.js"
 
 const RESERVE = 16_384
 const KEEP = 20_000
@@ -267,15 +268,14 @@ function files(rows: Row[], previous?: SessionMessage.CompactionCompleted) {
   }
   for (const { source, message } of rows) {
     if (message.role !== "assistant" || source.type !== "assistant") continue
-    for (const part of message.content) {
-      if (part.type !== "tool-call") continue
-      add(part.name, part.input)
-      if (part.name !== "execute") continue
-      // Pi exposes nested calls on tool results. OpenCode stores them in Code Mode's completion metadata.
-      const tool = source.content.find((item) => item.type === "tool" && item.id === part.id)
-      if (tool?.type !== "tool" || tool.state.status !== "completed") continue
+    for (const tool of SessionRecentText.replayableContent(source)) {
+      if (tool.type !== "tool" || tool.state.status !== "completed") continue
+      add(tool.name, tool.state.input)
+      if (tool.name !== "execute") continue
+      // Code Mode can finish even if individual calls failed or were interrupted.
       const nested = tool.state.metadata?.toolCalls
-      if (Array.isArray(nested)) for (const call of nested) if (isRecord(call)) add(call.tool, call.input)
+      if (!Array.isArray(nested)) continue
+      for (const call of nested) if (isRecord(call) && call.status === "completed") add(call.tool, call.input)
     }
   }
   return { readFiles: [...read].filter((path) => !modified.has(path)).sort(), modifiedFiles: [...modified].sort() }
@@ -292,8 +292,9 @@ const plan: Policy["plan"] = (input) => {
       .map((message) => ({ source: entry, message })),
   )
   const boundary = cut(rows)
-  if (!boundary || boundary.start <= 0) return
-  const start = boundary.start
+  if (!boundary) return
+  const start = retainedStart(input, boundary.start, (id) => rows.findIndex((row) => row.source.id === id))
+  if (start <= 0) return
 
   const removed = rows.slice(0, start)
   const turn =

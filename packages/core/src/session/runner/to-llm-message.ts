@@ -236,10 +236,6 @@ const toolResult = (tool: SessionMessage.AssistantTool, native: NativeMetadata |
   }
 }
 
-// Sessions migrated from V1 never recorded `time.ran`, so a completed call also counts as run.
-const ranTool = (item: SessionMessage.AssistantContent) =>
-  item.type === "tool" && (item.time.ran !== undefined || item.state.status === "completed")
-
 const assistant = (
   message: SessionMessage.Assistant,
   model: Model.Ref,
@@ -250,29 +246,11 @@ const assistant = (
   const sameModel = sameProvider && message.model.id === model.id
   // Item IDs, encrypted reasoning and signatures belong to the model and the account that produced them.
   const canReplay = sameModel && SessionHistory.sameCredential(message.credentialID, credentialID)
-  // A failed stream is retried from what had already happened: the local calls that ran and everything
-  // before them. Cutting after a local call's result keeps the retried request from ending on an assistant
-  // reply; hosted calls after it are provider-side reads, so the retry can redo them.
-  const kept =
-    message.error === undefined || message.error.type === "aborted"
-      ? message.content
-      : message.content.slice(
-          0,
-          message.content.findLastIndex((item) => item.type === "tool" && item.executed !== true && ranTool(item)) + 1,
-        )
   // A stream cut by Esc, a crash or a failure may end mid-block, so its last block's provider state is not
-  // replayed, and reasoning is only replayed once the model moved on to output. Calls it cut off before
-  // they ran are dropped; input errors stay so the model can reissue the call.
+  // replayed, and reasoning is only replayed once the model moved on to output.
   const cut = message.error !== undefined || message.finish === undefined
   const tail = cut ? message.content.at(-1) : undefined
-  const items = cut
-    ? kept.filter(
-        (item) =>
-          item.type !== "tool" ||
-          ranTool(item) ||
-          (item.state.status === "error" && item.state.error.type.startsWith("tool.input")),
-      )
-    : kept
+  const items = SessionRecentText.replayableContent(message)
   const content = items.flatMap((item, index): Array<AssistantMessage["content"][number]> => {
     if (item.type === "text")
       return [

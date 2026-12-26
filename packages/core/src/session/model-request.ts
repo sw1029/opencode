@@ -669,7 +669,7 @@ export const layer = Layer.effect(
       const hasHttpHooks =
         (yield* hooks.has("session", "http.request", scope.model.providerID)) ||
         (yield* hooks.has("session", "http.response", scope.model.providerID))
-      const http: StreamOptions["http"] = hasHttpHooks
+      const middleware: StreamOptions["http"] = hasHttpHooks
         ? (req, handler) =>
             Effect.gen(function* () {
               const request = yield* HttpClientRequest.toWeb(req)
@@ -699,6 +699,7 @@ export const layer = Layer.effect(
               return yield* reply(sent, response)
             })
         : undefined
+      const http = SessionLab.http(middleware)
       return { request, options: http ? { http } : {} }
     })
 
